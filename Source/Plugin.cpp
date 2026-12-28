@@ -1,5 +1,6 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "BeatAnalysis.h"
+#include "BeatGrabFonts.h"
 using namespace juce;
 
 static File musicDir() { return File::getSpecialLocation (File::userMusicDirectory).getChildFile ("BeatGrab"); }
@@ -9,12 +10,52 @@ static Colour bg, accent, textCol, glass, line, muted;
 static void setTheme (Colour b, Colour a, Colour t)
 {
     bg = b; accent = a; textCol = t;
-    glass = t.withAlpha (0.08f); line = t.withAlpha (0.22f); muted = t.withAlpha (0.7f);
+    glass = t.withAlpha (0.08f); line = t.withAlpha (0.15f); muted = t.withAlpha (0.7f);
 }
+
+// A tinted vertical fill and a fading rim give the surface depth at any theme colour.
+static void drawGlass (Graphics& g, Rectangle<float> bounds, float radius, Colour tint)
+{
+    auto r = bounds.reduced (0.75f);
+    ColourGradient fill (tint.interpolatedWith (Colours::white, 0.075f), r.getX(), r.getY(),
+                         tint.interpolatedWith (bg, 0.45f), r.getRight(), r.getBottom(), false);
+    g.setGradientFill (fill);
+    g.fillRoundedRectangle (r, radius);
+    g.setGradientFill (ColourGradient (textCol.withAlpha (0.32f), r.getX(), r.getY(),
+                                       textCol.withAlpha (0.07f), r.getRight(), r.getBottom(), false));
+    g.drawRoundedRectangle (r, radius, 1.0f);
+}
+
+struct MotionButton : TextButton
+{
+    using TextButton::TextButton;
+    float hover = 0, press = 0;
+
+    void advanceMotion (float blend)
+    {
+        const auto smooth = [blend] (float value, bool active)
+        {
+            const float target = active ? 1.0f : 0.0f;
+            return std::abs (target - value) < 0.006f ? target : value + blend * (target - value);
+        };
+        float h = smooth (hover, isEnabled() && (isOver() || hasKeyboardFocus (false)));
+        float p = smooth (press, isEnabled() && isDown());
+        if (h == hover && p == press) return;
+        hover = h;
+        press = p;
+        repaint();
+    }
+};
 
 struct Look : LookAndFeel_V4
 {
+    Typeface::Ptr regular = Typeface::createSystemTypefaceFor (beatgrab_fonts::regular, sizeof (beatgrab_fonts::regular));
+    Typeface::Ptr bold = Typeface::createSystemTypefaceFor (beatgrab_fonts::bold, sizeof (beatgrab_fonts::bold));
     Look() { apply(); }
+    Typeface::Ptr getTypefaceForFont (const Font& font) override
+    {
+        return font.isBold() ? bold : regular;
+    }
     void apply()
     {
         setColour (ComboBox::backgroundColourId, bg);
@@ -36,25 +77,35 @@ struct Look : LookAndFeel_V4
     void fillTextEditorBackground (Graphics& g, int w, int h, TextEditor& t) override
     {
         g.setColour (t.findColour (TextEditor::backgroundColourId));
-        g.fillRoundedRectangle (0, 0, (float) w, (float) h, 21);
+        g.fillRoundedRectangle (0, 0, (float) w, (float) h, 11);
     }
     void drawTextEditorOutline (Graphics& g, int w, int h, TextEditor& t) override
     {
         g.setColour (t.hasKeyboardFocus (true) ? accent : line);
-        g.drawRoundedRectangle (0.5f, 0.5f, w - 1.0f, h - 1.0f, 21, 1);
+        g.drawRoundedRectangle (0.5f, 0.5f, w - 1.0f, h - 1.0f, 11, 1);
     }
     void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool over, bool down) override
     {
-        const bool navigation = b.getButtonText() == "Settings" || b.getButtonText() == "Colors" || b.getButtonText() == "Recents";
-        if (navigation)
+        const auto* animated = dynamic_cast<const MotionButton*> (&b);
+        const float hover = animated ? animated->hover : float (over);
+        const float press = animated ? animated->press : float (down);
+        const bool primary = b.getButtonText() == "Download MP3";
+        const bool nav = b.getButtonText() == "Import" || b.getButtonText() == "Recents" || b.getButtonText() == "Settings";
+        if (nav)
         {
-            g.setColour (over || down ? line : glass);
-            g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 9);
+            const float opacity = b.getToggleState() ? 1.0f : hover * 0.65f;
+            const float width = 12.0f + 6.0f * opacity + 4.0f * hover - 2.0f * press;
+            g.setColour (accent.withAlpha (opacity));
+            g.fillRoundedRectangle ((b.getWidth()-width)*0.5f, (float)b.getHeight()-3, width, 2, 1);
             return;
         }
-        auto c = ! b.isEnabled() ? line : down ? accent.darker (0.2f) : over ? accent.brighter (0.15f) : accent;
-        g.setColour (c);
-        g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 21);
+        auto tint = primary ? accent : bg.interpolatedWith (textCol, b.getToggleState() ? 0.20f : 0.065f);
+        tint = tint.interpolatedWith (primary ? Colours::white : accent, 0.18f * hover);
+        tint = tint.interpolatedWith (bg, 0.16f * press);
+        if (! b.isEnabled()) tint = tint.interpolatedWith (bg, 0.5f);
+        g.setColour (tint);
+        g.fillRoundedRectangle (b.getLocalBounds().toFloat().reduced (1.7f * press, 1.1f * press), 11);
+
     }
 };
 
@@ -68,7 +119,17 @@ struct Player
         if (r == nullptr) return;
         AudioBuffer<float> fresh (2, (int) r->lengthInSamples);
         r->read (&fresh, 0, fresh.getNumSamples(), 0, true, true);
+        std::array<float, 128> envelope{};
+        const int n = fresh.getNumSamples();
+        for (size_t i = 0; i < envelope.size(); ++i)
+        {
+            int first = (int)((int64)i*n/128), last = (int)((int64)(i+1)*n/128);
+            if (last > first) envelope[i] = fresh.getRMSLevel (0, first, last-first);
+        }
+        float peak = *std::max_element (envelope.begin(), envelope.end());
+        if (peak > 0) for (auto& level : envelope) level = std::sqrt (level/peak);
         const SpinLock::ScopedLockType sl (lock);
+        waveform = envelope;
         std::swap (audio, fresh);
         rate = r->sampleRate;
         file = f;
@@ -95,6 +156,7 @@ struct Player
         }
     }
 
+    std::array<float, 128> waveform{};
     SpinLock lock;
     AudioBuffer<float> audio;
     double rate = 44100;
@@ -107,18 +169,16 @@ struct Panel : Component
 {
     void paint (Graphics& g) override
     {
-        g.setColour (bg);
-        g.fillAll();
-        g.setColour (line);
-        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1), 16, 1);
+        drawGlass (g, getLocalBounds().toFloat(), 18, bg.interpolatedWith (textCol, 0.04f));
     }
 };
 
-class Editor : public AudioProcessorEditor, private Thread, private ListBoxModel, private ChangeListener, public DragAndDropContainer
+class Editor : public AudioProcessorEditor, private Thread, private Timer, private ListBoxModel, private ChangeListener, public DragAndDropContainer
 {
 public:
     explicit Editor (AudioProcessor& p) : AudioProcessorEditor (p), Thread ("download"), player (dynamic_cast<PlayerHost&> (p).player)
     {
+        loadSettings();
         file = player.file;
         if (file.existsAsFile())
             drag.setText ("Loaded on this track\n" + file.getFileName(), dontSendNotification);
@@ -136,12 +196,14 @@ public:
                    || link.startsWith ("https://youtu.be/")))
                 return status.setText ("That isn't a YouTube link", dontSendNotification);
             button.setEnabled (false);
+            displayMetrics ("Waiting");
             status.setText ("Downloading...", dontSendNotification);
             startThread();
         };
         drag.setJustificationType (Justification::centred);
         drag.setColour (Label::textColourId, textCol);
         drag.addMouseListener (this, false);
+        status.setJustificationType (Justification::centred);
 
         for (Component* c : { (Component*) &url, (Component*) &button, (Component*) &status, (Component*) &drag })
             addAndMakeVisible (c);
@@ -152,9 +214,8 @@ public:
         refresh();
         list.setVisible (false);
 
-        loadSettings();
-        if (file.existsAsFile()) status.setText (cached (file), dontSendNotification);
-        for (auto* b : { &settingsBtn, &colorsBtn, &recentBtn })
+        if (file.existsAsFile()) displayMetrics (cached (file));
+        for (auto* b : { &homeBtn, &settingsBtn, &recentBtn })
             addAndMakeVisible (b);
         addChildComponent (settings);
         addChildComponent (colors);
@@ -167,7 +228,9 @@ public:
         for (Component* c : { (Component*) &qualityLabel, (Component*) &qualityBox, (Component*) &note })
             settings.addAndMakeVisible (c);
         settings.addAndMakeVisible (themeButton);
-        themeButton.onClick = [this] { colorsBtn.triggerClick(); };
+        themeButton.onClick = [this] { pick (target); showPage (Page::colours); };
+        colors.addAndMakeVisible (backBtn);
+        backBtn.onClick = [this] { showPage (Page::settings); };
 
         for (auto* b : { &bgBtn, &accentBtn, &textBtn, &resetBtn })
             colors.addAndMakeVisible (b);
@@ -176,72 +239,103 @@ public:
         bgBtn.onClick = [this] { pick (0); };
         accentBtn.onClick = [this] { pick (1); };
         textBtn.onClick = [this] { pick (2); };
-        resetBtn.onClick = [this] { setTheme (Colour (0xff17171f), Colour (0xff7c5cff), Colours::white); themeChanged(); pick (target); saveSettings(); };
+        resetBtn.onClick = [this] { setTheme (Colour (0xff000000), Colour (0xffb18aff), Colours::white); themeChanged(); pick (target); saveSettings(); };
 
-        settingsBtn.onClick = [this] { toggle (settings, colors); };
-        colorsBtn.onClick = [this] { pick (target); toggle (colors, settings); };
-        recentBtn.onClick = [this]
-        {
-            list.setVisible (! list.isVisible());
-            setSize (list.isVisible() ? 700 : 480, 300);
-            repaint();
-        };
+        homeBtn.onClick = [this] { showPage (Page::home); };
+        settingsBtn.onClick = [this] { showPage (Page::settings); };
+        recentBtn.onClick = [this] { refresh(); showPage (Page::recent); };
         themeChanged();
-        setSize (480, 300);
+        setSize (620, 438);
+        showPage (Page::home);
+        startTimerHz (30);
     }
 
-    ~Editor() override { stopThread (5000); setLookAndFeel (nullptr); }
+    ~Editor() override { stopTimer(); stopThread (5000); setLookAndFeel (nullptr); }
 
     void paint (Graphics& g) override
     {
         g.fillAll (bg);
-
-        if (list.isVisible())
+        // Keep the centre black; only two soft pools of light reach in from the edges.
+        auto light = [&g] (float x, float y, float radius, Colour colour)
         {
-        g.setColour (glass);
-        g.fillRoundedRectangle (472, 12, 216, 276, 22);
-        g.setColour (textCol);
-        g.setFont (Font (FontOptions (15.0f, Font::bold)));
-        g.drawText ("Recent downloads", 488, 20, 190, 24, Justification::centredLeft);
+            ColourGradient glow (colour, x, y, colour.withAlpha (0.0f), x+radius, y, true);
+            glow.addColour (0.55, colour.withMultipliedAlpha (0.34f));
+            g.setGradientFill (glow);
+            g.fillRect (Rectangle<float> (x-radius, y-radius, 2*radius, 2*radius));
+        };
+        light (106 + 84*std::sin (phase), -48, 225, accent.withAlpha (0.24f));
+        light (512 + 76*std::cos (phase), 482, 205, accent.withRotatedHue (0.065f).withAlpha (0.20f));
+        g.setColour (accent);
+        // Three nested open contours form a single sound-groove mark.
+        for (int i = 0; i < 3; ++i)
+        {
+            const float dx = 5.0f*i;
+            Path groove;
+            groove.startNewSubPath (31+dx, 45-dx*0.15f);
+            groove.lineTo (38+dx, 30-dx*0.15f);
+            groove.quadraticTo (40+dx, 26-dx*0.15f, 44+dx, 26-dx*0.15f);
+            g.strokePath (groove, PathStrokeType (2.6f, PathStrokeType::curved, PathStrokeType::rounded));
         }
         g.setColour (textCol);
-        g.setFont (Font (FontOptions (22.0f, Font::bold)));
-        g.setColour (accent);
-        g.fillRoundedRectangle (24, 23, 4, 18, 2);
+        g.setFont (Font (FontOptions (look.bold)).withHeight (25));
+        g.drawText ("BeatGrab", 65, 16, 160, 40, Justification::centredLeft);
+        g.setColour (line);
+        g.fillRect (30, 70, 560, 1);
+        if (page == Page::settings || page == Page::colours) return;
         g.setColour (textCol);
-        g.drawText ("BeatGrab", 36, 18, 200, 28, Justification::centredLeft);
-
-        auto box = drag.getBounds().toFloat();
-        g.setColour (glass);
-        g.fillRoundedRectangle (box, 22);
-        g.setColour (file.existsAsFile() ? accent : line);
-        g.drawRoundedRectangle (box, 22, 1.0f);
+        g.setFont (Font (FontOptions (look.bold)).withHeight (19));
+        g.drawText (page == Page::recent ? "Recent downloads" : "Import audio", 30, 90, 500, 30, Justification::centredLeft);
+        if (page == Page::recent)
+        {
+            if (recent.isEmpty())
+            {
+                g.setColour (muted);
+                g.setFont (Font (FontOptions (look.regular)).withHeight (15));
+                g.drawText ("Your downloads will appear here", 30, 178, 560, 40, Justification::centred);
+            }
+            return;
+        }
+        g.setColour (bg.interpolatedWith (textCol, 0.045f));
+        g.fillRoundedRectangle (30, 194, 560, 196, 16);
+        g.setColour (line);
+        g.fillRect (299, 216, 1, 66);
+        paintMetric (g, 54, "TEMPO  /  BPM", bpmValue);
+        paintMetric (g, 325, "MUSICAL KEY", keyValue);
+        std::array<float, 128> levels{};
+        {
+            const SpinLock::ScopedTryLockType sl (player.lock);
+            if (sl.isLocked()) levels = player.waveform;
+        }
+        g.setGradientFill (ColourGradient (accent.withAlpha (0.44f), 54, 314, accent, 566, 314, false));
+        for (size_t i = 0; i < levels.size(); ++i)
+        {
+            float h = jmax (1.2f, 29*levels[i]);
+            g.fillRoundedRectangle (54+(float)i*4.0f, 316-h*0.5f, 2.4f, h, 1.2f);
+        }
     }
 
     void resized() override
     {
-        list.setBounds (480, 50, 204, 236);
-        settingsBtn.setBounds (196, 18, 84, 28);
-        colorsBtn.setBounds (288, 18, 76, 28);
-        recentBtn.setBounds (372, 18, 84, 28);
-        settings.setBounds (24, 60, 432, 222);
-        colors.setBounds (24, 60, 432, 222);
-        themeButton.setBounds (16, 138, 150, 34);
-        qualityLabel.setBounds (16, 20, 120, 30);
-        qualityBox.setBounds (140, 20, 200, 30);
-        note.setBounds (16, 60, 400, 50);
-        bgBtn.setBounds (12, 14, 110, 30);
-        accentBtn.setBounds (12, 52, 110, 30);
-        textBtn.setBounds (12, 90, 110, 30);
-        resetBtn.setBounds (12, 178, 110, 30);
-        picker.setBounds (134, 10, 286, 202);
-        auto r = getLocalBounds().withWidth (480).reduced (24, 18);
-        r.removeFromTop (46);
-        url.setBounds (r.removeFromTop (42));
-        r.removeFromTop (10);
-        button.setBounds (r.removeFromTop (42));
-        status.setBounds (r.removeFromTop (30));
-        drag.setBounds (r);
+        homeBtn.setBounds (351, 19, 74, 32);
+        recentBtn.setBounds (427, 19, 78, 32);
+        settingsBtn.setBounds (508, 19, 82, 32);
+        url.setBounds (30, 132, 410, 42);
+        button.setBounds (452, 132, 138, 42);
+        drag.setBounds (51, 339, 518, 43);
+        status.setBounds (30, 395, 560, 29);
+        list.setBounds (30, 133, 560, 280);
+        settings.setBounds (30, 92, 560, 298);
+        colors.setBounds (settings.getBounds());
+        qualityLabel.setBounds (18, 22, 185, 34);
+        qualityBox.setBounds (224, 22, 254, 34);
+        note.setBounds (18, 66, 460, 44);
+        themeButton.setBounds (22, 145, 160, 36);
+        bgBtn.setBounds (20, 20, 140, 32);
+        accentBtn.setBounds (20, 58, 140, 32);
+        textBtn.setBounds (20, 96, 140, 32);
+        resetBtn.setBounds (20, 147, 140, 30);
+        backBtn.setBounds (20, 190, 140, 30);
+        picker.setBounds (178, 14, 306, 214);
     }
 
     void mouseDrag (const MouseEvent& e) override
@@ -251,15 +345,56 @@ public:
     }
 
 private:
+    float phase = 0;
+    double lastTick = 0;
+    void timerCallback() override
+    {
+        const double now = Time::getMillisecondCounterHiRes();
+        const float dt = (float) jlimit (0.0, 0.12, (now-lastTick)*0.001);
+        lastTick = now;
+        if (!isShowing()) return;
+        phase = std::fmod (phase + dt * MathConstants<float>::twoPi / 16.0f, MathConstants<float>::twoPi);
+        for (auto* control : { &button, &homeBtn, &recentBtn, &settingsBtn, &themeButton, &backBtn,
+                               &bgBtn, &accentBtn, &textBtn, &resetBtn })
+            if (control->isShowing()) control->advanceMotion (1.0f-std::exp (-dt*15.0f));
+        repaint (0, 0, 420, 178);
+        repaint (230, 276, getWidth()-230, getHeight()-276);
+    }
+
     static File settingsFile() { return musicDir().getChildFile ("settings.txt"); }
+
+    String bpmValue { "Pending" }, keyValue { "Pending" };
+
+    void paintMetric (Graphics& g, int x, const String& title, const String& value)
+    {
+        g.setColour (muted);
+        g.setFont (Font (FontOptions (look.regular)).withHeight (12));
+        g.drawText (title, x, 211, 235, 21, Justification::centredLeft);
+        g.setColour (textCol);
+        g.setFont (Font (FontOptions (look.regular)).withHeight (46));
+        g.drawFittedText (value, x-1, 235, 240, 56, Justification::centredLeft, 1);
+    }
+
+    void displayMetrics (const String& details)
+    {
+        if (details.contains ("  /  "))
+        {
+            bpmValue = details.upToFirstOccurrenceOf ("  /  ", false, false).replace (" BPM", "");
+            keyValue = details.fromFirstOccurrenceOf ("  /  ", false, false);
+        }
+        else bpmValue = keyValue = details.isEmpty() ? String ("Pending") : details;
+        repaint();
+    }
 
     void loadSettings()
     {
         StringArray v;
         v.addLines (settingsFile().loadFileAsString());
-        setTheme (Colour (0xff17171f), Colour (0xff7c5cff), Colours::white);
+        setTheme (Colour (0xff000000), Colour (0xffb18aff), Colours::white);
         if (v.size() < 4) return;
         quality = jlimit (1, 4, v[0].getIntValue());
+        if (Colour::fromString (v[1]) == Colour (0xff17171f) && Colour::fromString (v[2]) == Colour (0xff7c5cff)
+            && Colour::fromString (v[3]) == Colours::white) return;
         setTheme (Colour::fromString (v[1]), Colour::fromString (v[2]), Colour::fromString (v[3]));
     }
 
@@ -273,8 +408,11 @@ private:
     void themeChanged()
     {
         look.apply();
-        for (auto* tab : { &settingsBtn, &colorsBtn, &recentBtn })
-            tab->setColour (TextButton::textColourOffId, textCol);
+        for (auto* control : { &homeBtn, &settingsBtn, &recentBtn, &themeButton, &bgBtn, &accentBtn, &textBtn, &resetBtn, &backBtn })
+        {
+            control->setColour (TextButton::textColourOffId, textCol);
+            control->setColour (TextButton::textColourOnId, textCol);
+        }
         sendLookAndFeelChange();
         url.applyColourToAllText (textCol);
         url.setTextToShowWhenEmpty ("Paste a YouTube link", muted);
@@ -285,16 +423,29 @@ private:
         repaint();
     }
 
-    void toggle (Panel& show, Panel& hide)
+    enum class Page { home, recent, settings, colours };
+    Page page = Page::home;
+
+    void showPage (Page next)
     {
-        hide.setVisible (false);
-        show.setVisible (! show.isVisible());
-        show.toFront (false);
+        page = next;
+        for (Component* c : { (Component*) &url, (Component*) &button, (Component*) &drag, (Component*) &status })
+            c->setVisible (page == Page::home);
+        list.setVisible (page == Page::recent);
+        settings.setVisible (page == Page::settings);
+        colors.setVisible (page == Page::colours);
+        homeBtn.setToggleState (page == Page::home, dontSendNotification);
+        recentBtn.setToggleState (page == Page::recent, dontSendNotification);
+        settingsBtn.setToggleState (page == Page::settings || page == Page::colours, dontSendNotification);
+        repaint();
     }
 
     void pick (int t)
     {
         target = t;
+        bgBtn.setToggleState (t == 0, dontSendNotification);
+        accentBtn.setToggleState (t == 1, dontSendNotification);
+        textBtn.setToggleState (t == 2, dontSendNotification);
         picker.setCurrentColour (t == 0 ? bg : t == 1 ? accent : textCol, dontSendNotification);
     }
 
@@ -325,11 +476,11 @@ private:
         g.setColour (selected ? line : glass);
         g.fillRoundedRectangle (2.0f, 3.0f, w - 4.0f, h - 6.0f, 14);
         g.setColour (textCol);
-        g.setFont (Font (FontOptions (13.0f)));
+        g.setFont (Font (FontOptions (look.regular)).withHeight (13.0f));
         g.drawFittedText (recent[row].getFileNameWithoutExtension(), 12, 6, w - 24, h - 28,
                           Justification::centredLeft, 2);
         g.setColour (muted);
-        g.setFont (Font (FontOptions (12.0f)));
+        g.setFont (Font (FontOptions (look.regular)).withHeight (12.0f));
         g.drawText (recentDetails[row].isEmpty() ? "Select to analyse" : recentDetails[row], 12, h-23, w-24, 18, Justification::centredLeft);
     }
 
@@ -337,7 +488,9 @@ private:
     {
         if (isThreadRunning() || ! isPositiveAndBelow (row, recent.size())) return;
         selectedFile = recent[row];
+        showPage (Page::home);
         button.setEnabled (false);
+        displayMetrics ("Analysing");
         status.setText ("Loading beat...", dontSendNotification);
         startThread();
     }
@@ -345,7 +498,7 @@ private:
     static File cacheFile (const File& f)
     {
         auto id = f.getFileName() + "|" + String (f.getSize()) + "|" + String (f.getLastModificationTime().toMilliseconds());
-        return musicDir().getChildFile (".analysis").getChildFile (String::toHexString (id.hashCode64()) + ".txt");
+        return musicDir().getChildFile (".analysis-v2").getChildFile (String::toHexString (id.hashCode64()) + ".txt");
     }
 
     static String cached (const File& f) { return cacheFile (f).loadFileAsString().trim(); }
@@ -359,23 +512,30 @@ private:
         std::unique_ptr<AudioFormatReader> reader (formats.createReaderFor (f));
         if (!reader || reader->sampleRate < 1) return "Analysis unavailable";
         auto length = jmin (reader->lengthInSamples, (int64) (36 * reader->sampleRate));
-        auto start = (reader->lengthInSamples - length) / 4;
         std::vector<float> mono;
-        double sum = 0, phase = 0;
-        int count = 0;
-        AudioBuffer<float> block (2, 8192);
-        for (int64 offset = 0; offset < length; offset += block.getNumSamples())
+        // For long files sample three separated passages, avoiding reliance on one intro or break.
+        const int parts = reader->lengthInSamples > length ? 3 : 1;
+        const int64 partLength = length / parts;
+        mono.reserve ((size_t)(length * 11025.0 / reader->sampleRate + 8));
+        for (int part = 0; part < parts; ++part)
         {
-            if (threadShouldExit()) return {};
-            int n = (int) jmin ((int64) block.getNumSamples(), length-offset);
-            if (!reader->read (&block, 0, n, start+offset, true, true)) return "Analysis unavailable";
-            for (int i = 0; i < n; ++i)
+            int64 start = parts == 1 ? 0 : (reader->lengthInSamples - partLength) * (1 + 4*part) / 10;
+            double sum = 0, phase = 0;
+            int count = 0;
+            AudioBuffer<float> block (2, 8192);
+            for (int64 offset = 0; offset < partLength; offset += block.getNumSamples())
             {
-                sum += reader->numChannels > 1 ? 0.5*(block.getSample (0,i)+block.getSample (1,i)) : block.getSample (0,i);
-                ++count;
-                phase += 11025;
-                while (phase >= reader->sampleRate) { mono.push_back ((float)(sum/count)); phase -= reader->sampleRate; }
-                if (phase < 11025) { sum = 0; count = 0; }
+                if (threadShouldExit()) return {};
+                int n = (int) jmin ((int64) block.getNumSamples(), partLength-offset);
+                if (!reader->read (&block, 0, n, start+offset, true, true)) return "Analysis unavailable";
+                for (int i = 0; i < n; ++i)
+                {
+                    sum += reader->numChannels > 1 ? 0.5*(block.getSample (0,i)+block.getSample (1,i)) : block.getSample (0,i);
+                    ++count;
+                    phase += 11025;
+                    while (phase >= reader->sampleRate) { mono.push_back ((float)(sum/count)); phase -= reader->sampleRate; }
+                    if (phase < 11025) { sum = 0; count = 0; }
+                }
             }
         }
         auto estimate = beatgrab::analyse (mono, [this] { return threadShouldExit(); });
@@ -383,6 +543,8 @@ private:
         static const char* names[] = {"C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"};
         String tempo = estimate.bpm ? String (estimate.bpm) + " BPM" : String ("Tempo unclear");
         String key = estimate.key < 0 ? String ("Key unclear") : String (names[estimate.key%12]) + (estimate.key < 12 ? " major" : " minor");
+        if (estimate.tentativeTempo) tempo = "~" + tempo;
+        if (estimate.tentativeKey) key = "~" + key;
         auto description = tempo + "  /  " + key;
         auto destination = cacheFile (f);
         destination.getParentDirectory().createDirectory();
@@ -423,6 +585,13 @@ private:
         String details;
         if (path.isNotEmpty())
         {
+            Component::SafePointer<Editor> editor (this);
+            MessageManager::callAsync ([editor] {
+                if (editor != nullptr) {
+                    editor->displayMetrics ("Analysing");
+                    editor->status.setText ("Listening for tempo and key...", dontSendNotification);
+                }
+            });
             player.load (track);
             details = analyseFile (track);
         }
@@ -434,9 +603,13 @@ private:
             if (safe == nullptr) return;
             safe->button.setEnabled (true);
             if (path.isEmpty())
+            {
+                safe->displayMetrics ({});
                 return safe->status.setText ("Failed: check the link and tools folder", dontSendNotification);
+            }
             safe->file = File (path);
-            safe->status.setText (details, dontSendNotification);
+            safe->displayMetrics (details);
+            safe->status.setText (details.contains ("~") ? "~ indicates a tentative estimate" : String(), dontSendNotification);
             safe->refresh();
             safe->repaint();
             safe->drag.setText ("Loaded on this track. Press play, or drag\n" + safe->file.getFileName(), dontSendNotification);
@@ -447,7 +620,7 @@ private:
     Look look;
     ListBox list;
     Panel settings, colors;
-    TextButton settingsBtn { "Settings" }, colorsBtn { "Colors" }, recentBtn { "Recents" },
+    MotionButton settingsBtn { "Settings" }, homeBtn { "Import" }, backBtn { "Back to settings" }, recentBtn { "Recents" },
                bgBtn { "Background" }, accentBtn { "Accent" }, textBtn { "Text" }, resetBtn { "Reset" };
     ComboBox qualityBox;
     Label qualityLabel, note;
@@ -455,13 +628,13 @@ private:
     int quality = 1, target = 0;
     Array<File> recent;
     TextEditor url;
-    TextButton button { "Download MP3" };
+    MotionButton button { "Download MP3" };
     Label status, drag { {}, "Your beat will appear here" };
     String link;
     File file, selectedFile;
     int downloadQuality = 1;
     StringArray recentDetails;
-    TextButton themeButton { "Change theme" };
+    MotionButton themeButton { "Change theme" };
 };
 
 class Processor : public AudioProcessor, public PlayerHost

@@ -8,7 +8,7 @@
 
 namespace beatgrab
 {
-struct Estimate { int bpm = 0, key = -1; };
+struct Estimate { int bpm = 0, key = -1; bool tentativeKey = false, tentativeTempo = false; };
 
 // Input is mono at 11025 Hz. Bound the caller's excerpt to limit background work.
 template<class Cancel>
@@ -51,12 +51,15 @@ Estimate analyse(const std::vector<float>& audio, Cancel cancelled)
             previous[i] = logMag;
         }
         onset.push_back(pos ? flux : 0);
+        const double peak = *std::max_element(mag.begin()+10, mag.begin()+250);
         for (int i = 10; i < 250; ++i)
         {
-            if (mag[i] < 0.04 || mag[i] <= mag[i-1] || mag[i] <= mag[i+1]) continue;
+            if (mag[i] < std::max(0.0001, peak*0.075) || mag[i] <= mag[i-1] || mag[i] <= mag[i+1]) continue;
             const double shift = 0.5*(mag[i-1]-mag[i+1])/(mag[i-1]-2*mag[i]+mag[i+1]);
             const double note = 69 + 12*std::log2((i+shift)*11025.0/(size*440));
-            chroma[(int)std::lround(note)%12] += mag[i]/std::sqrt(i);
+            double prominence = mag[i] / (0.001 + 0.5*(mag[i-3]+mag[i+3]));
+            if (prominence >= 3)
+                chroma[(int)std::lround(note)%12] += std::sqrt(mag[i]) * std::min(8.0, prominence) / std::pow(i, 0.25);
         }
     }
     Estimate result;
@@ -64,8 +67,8 @@ Estimate analyse(const std::vector<float>& audio, Cancel cancelled)
     {
         double mean = std::accumulate(onset.begin(), onset.end(), 0.0)/onset.size();
         for (auto& x : onset) x -= mean;
-        double best = 0.27;
-        for (int bpm = 60; bpm <= 190; ++bpm)
+        double best = 0.18;
+        for (int bpm = 50; bpm <= 210; ++bpm)
         {
             double lag = 60*11025.0/(hop*bpm);
             int k = (int)lag;
@@ -78,6 +81,7 @@ Estimate analyse(const std::vector<float>& audio, Cancel cancelled)
             double score = dot/std::sqrt(a*b+1e-18) * (1-0.075*std::abs(std::log2(bpm/115.0)));
             if (score > best) { best = score; result.bpm = bpm; }
         }
+        result.tentativeTempo = result.bpm > 0 && best < 0.30;
     }
     constexpr double profiles[2][12] = {
         {6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88},
@@ -101,7 +105,8 @@ Estimate analyse(const std::vector<float>& audio, Cancel cancelled)
         if (score > best) { second = best; best = score; result.key = key; }
         else second = std::max(second, score);
     }
-    if (best < 0.55 || best-second < 0.045) result.key = -1;
+    if (best < 0.42) result.key = -1;
+    else result.tentativeKey = best < 0.58 || best-second < 0.05;
     return result;
 }
 }
