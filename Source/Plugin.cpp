@@ -1,4 +1,5 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include "BeatAnalysis.h"
 using namespace juce;
 
 static File musicDir() { return File::getSpecialLocation (File::userMusicDirectory).getChildFile ("BeatGrab"); }
@@ -44,6 +45,13 @@ struct Look : LookAndFeel_V4
     }
     void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool over, bool down) override
     {
+        const bool navigation = b.getButtonText() == "Settings" || b.getButtonText() == "Colors" || b.getButtonText() == "Recents";
+        if (navigation)
+        {
+            g.setColour (over || down ? line : glass);
+            g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 9);
+            return;
+        }
         auto c = ! b.isEnabled() ? line : down ? accent.darker (0.2f) : over ? accent.brighter (0.15f) : accent;
         g.setColour (c);
         g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 21);
@@ -120,8 +128,10 @@ public:
         url.setJustification (Justification::centredLeft);
         button.onClick = [this]
         {
-            link = url.getText().trim();
             if (isThreadRunning()) return;
+            link = url.getText().trim();
+            selectedFile = File();
+            downloadQuality = quality;
             if (! (link.startsWith ("https://www.youtube.com/") || link.startsWith ("https://youtube.com/")
                    || link.startsWith ("https://youtu.be/")))
                 return status.setText ("That isn't a YouTube link", dontSendNotification);
@@ -143,6 +153,7 @@ public:
         list.setVisible (false);
 
         loadSettings();
+        if (file.existsAsFile()) status.setText (cached (file), dontSendNotification);
         for (auto* b : { &settingsBtn, &colorsBtn, &recentBtn })
             addAndMakeVisible (b);
         addChildComponent (settings);
@@ -155,6 +166,8 @@ public:
         note.setText ("Higher settings can't add detail that YouTube's audio doesn't have.", dontSendNotification);
         for (Component* c : { (Component*) &qualityLabel, (Component*) &qualityBox, (Component*) &note })
             settings.addAndMakeVisible (c);
+        settings.addAndMakeVisible (themeButton);
+        themeButton.onClick = [this] { colorsBtn.triggerClick(); };
 
         for (auto* b : { &bgBtn, &accentBtn, &textBtn, &resetBtn })
             colors.addAndMakeVisible (b);
@@ -183,13 +196,20 @@ public:
     {
         g.fillAll (bg);
 
+        if (list.isVisible())
+        {
         g.setColour (glass);
         g.fillRoundedRectangle (472, 12, 216, 276, 22);
         g.setColour (textCol);
         g.setFont (Font (FontOptions (15.0f, Font::bold)));
         g.drawText ("Recent downloads", 488, 20, 190, 24, Justification::centredLeft);
+        }
+        g.setColour (textCol);
         g.setFont (Font (FontOptions (22.0f, Font::bold)));
-        g.drawText ("BeatGrab", 24, 18, 200, 28, Justification::centredLeft);
+        g.setColour (accent);
+        g.fillRoundedRectangle (24, 23, 4, 18, 2);
+        g.setColour (textCol);
+        g.drawText ("BeatGrab", 36, 18, 200, 28, Justification::centredLeft);
 
         auto box = drag.getBounds().toFloat();
         g.setColour (glass);
@@ -206,6 +226,7 @@ public:
         recentBtn.setBounds (372, 18, 84, 28);
         settings.setBounds (24, 60, 432, 222);
         colors.setBounds (24, 60, 432, 222);
+        themeButton.setBounds (16, 138, 150, 34);
         qualityLabel.setBounds (16, 20, 120, 30);
         qualityBox.setBounds (140, 20, 200, 30);
         note.setBounds (16, 60, 400, 50);
@@ -252,6 +273,8 @@ private:
     void themeChanged()
     {
         look.apply();
+        for (auto* tab : { &settingsBtn, &colorsBtn, &recentBtn })
+            tab->setColour (TextButton::textColourOffId, textCol);
         sendLookAndFeelChange();
         url.applyColourToAllText (textCol);
         url.setTextToShowWhenEmpty ("Paste a YouTube link", muted);
@@ -288,6 +311,8 @@ private:
         recent = musicDir().findChildFiles (File::findFiles, false, "*.mp3");
         std::sort (recent.begin(), recent.end(), [] (const File& a, const File& b)
                    { return a.getLastModificationTime() > b.getLastModificationTime(); });
+        recentDetails.clear();
+        for (const auto& entry : recent) recentDetails.add (cached (entry));
         list.updateContent();
         list.repaint();
     }
@@ -301,55 +326,117 @@ private:
         g.fillRoundedRectangle (2.0f, 3.0f, w - 4.0f, h - 6.0f, 14);
         g.setColour (textCol);
         g.setFont (Font (FontOptions (13.0f)));
-        g.drawFittedText (recent[row].getFileNameWithoutExtension(), 12, 6, w - 24, h - 12,
+        g.drawFittedText (recent[row].getFileNameWithoutExtension(), 12, 6, w - 24, h - 28,
                           Justification::centredLeft, 2);
+        g.setColour (muted);
+        g.setFont (Font (FontOptions (12.0f)));
+        g.drawText (recentDetails[row].isEmpty() ? "Select to analyse" : recentDetails[row], 12, h-23, w-24, 18, Justification::centredLeft);
     }
 
     void listBoxItemClicked (int row, const MouseEvent&) override
     {
         if (isThreadRunning() || ! isPositiveAndBelow (row, recent.size())) return;
-        file = recent[row];
-        player.load (file);
-        drag.setText ("Loaded on this track\n" + file.getFileName(), dontSendNotification);
-        repaint();
+        selectedFile = recent[row];
+        button.setEnabled (false);
+        status.setText ("Loading beat...", dontSendNotification);
+        startThread();
+    }
+
+    static File cacheFile (const File& f)
+    {
+        auto id = f.getFileName() + "|" + String (f.getSize()) + "|" + String (f.getLastModificationTime().toMilliseconds());
+        return musicDir().getChildFile (".analysis").getChildFile (String::toHexString (id.hashCode64()) + ".txt");
+    }
+
+    static String cached (const File& f) { return cacheFile (f).loadFileAsString().trim(); }
+
+    String analyseFile (const File& f)
+    {
+        auto existing = cached (f);
+        if (existing.isNotEmpty()) return existing;
+        AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> reader (formats.createReaderFor (f));
+        if (!reader || reader->sampleRate < 1) return "Analysis unavailable";
+        auto length = jmin (reader->lengthInSamples, (int64) (36 * reader->sampleRate));
+        auto start = (reader->lengthInSamples - length) / 4;
+        std::vector<float> mono;
+        double sum = 0, phase = 0;
+        int count = 0;
+        AudioBuffer<float> block (2, 8192);
+        for (int64 offset = 0; offset < length; offset += block.getNumSamples())
+        {
+            if (threadShouldExit()) return {};
+            int n = (int) jmin ((int64) block.getNumSamples(), length-offset);
+            if (!reader->read (&block, 0, n, start+offset, true, true)) return "Analysis unavailable";
+            for (int i = 0; i < n; ++i)
+            {
+                sum += reader->numChannels > 1 ? 0.5*(block.getSample (0,i)+block.getSample (1,i)) : block.getSample (0,i);
+                ++count;
+                phase += 11025;
+                while (phase >= reader->sampleRate) { mono.push_back ((float)(sum/count)); phase -= reader->sampleRate; }
+                if (phase < 11025) { sum = 0; count = 0; }
+            }
+        }
+        auto estimate = beatgrab::analyse (mono, [this] { return threadShouldExit(); });
+        if (threadShouldExit()) return {};
+        static const char* names[] = {"C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"};
+        String tempo = estimate.bpm ? String (estimate.bpm) + " BPM" : String ("Tempo unclear");
+        String key = estimate.key < 0 ? String ("Key unclear") : String (names[estimate.key%12]) + (estimate.key < 12 ? " major" : " minor");
+        auto description = tempo + "  /  " + key;
+        auto destination = cacheFile (f);
+        destination.getParentDirectory().createDirectory();
+        destination.replaceWithText (description);
+        return description;
     }
 
     void run() override
     {
         musicDir().createDirectory();
-        auto result = musicDir().getChildFile ("last.txt");
-        result.deleteFile();
-
-        StringArray args { toolsDir().getChildFile ("yt-dlp.exe").getFullPathName(),
-            "--no-playlist", "-x", "--audio-format", "mp3", "--audio-quality", StringArray ({ "0", "320K", "192K", "128K" })[quality - 1],
-            "--ffmpeg-location", toolsDir().getFullPathName(),
-            "--js-runtimes", "deno:" + toolsDir().getChildFile ("deno.exe").getFullPathName(),
-            "--windows-filenames", "--no-mtime",
-            "-o", musicDir().getChildFile ("%(title)s.%(ext)s").getFullPathName(),
-            "--print-to-file", "after_move:filepath", result.getFullPathName(),
-            "--", link };
-
-        ChildProcess proc;
-        bool ok = proc.start (args, 0); // no output pipes, so it can't stall
-
-        while (ok && proc.isRunning())
+        File track = selectedFile;
+        if (track == File())
         {
-            if (threadShouldExit()) { proc.kill(); return; }
-            wait (200);
-        }
+            TemporaryFile temporary;
+            auto result = temporary.getFile();
+            StringArray args { toolsDir().getChildFile ("yt-dlp.exe").getFullPathName(),
+                "--no-playlist", "-x", "--audio-format", "mp3", "--audio-quality", StringArray ({ "0", "320K", "192K", "128K" })[downloadQuality - 1],
+                "--ffmpeg-location", toolsDir().getFullPathName(),
+                "--js-runtimes", "deno:" + toolsDir().getChildFile ("deno.exe").getFullPathName(),
+                "--windows-filenames", "--no-mtime",
+                "-o", musicDir().getChildFile ("%(title)s.%(ext)s").getFullPathName(),
+                "--print-to-file", "after_move:filepath", result.getFullPathName(),
+                "--", link };
 
-        auto path = result.loadFileAsString().trim();
-        if (path.isNotEmpty()) player.load (File (path));
+            ChildProcess proc;
+            bool ok = proc.start (args, 0); // no output pipes, so it can't stall
+
+            while (ok && proc.isRunning())
+            {
+                if (threadShouldExit()) { proc.kill(); return; }
+                wait (200);
+            }
+
+            auto path = result.loadFileAsString().trim();
+            if (ok && proc.getExitCode() == 0 && File::isAbsolutePath (path)) track = File (path);
+        }
+        auto path = track.existsAsFile() ? track.getFullPathName() : String();
+        String details;
+        if (path.isNotEmpty())
+        {
+            player.load (track);
+            details = analyseFile (track);
+        }
+        if (threadShouldExit()) return;
         Component::SafePointer<Editor> safe (this);
 
-        MessageManager::callAsync ([safe, path]
+        MessageManager::callAsync ([safe, path, details]
         {
             if (safe == nullptr) return;
             safe->button.setEnabled (true);
             if (path.isEmpty())
                 return safe->status.setText ("Failed: check the link and tools folder", dontSendNotification);
             safe->file = File (path);
-            safe->status.setText ("Done!", dontSendNotification);
+            safe->status.setText (details, dontSendNotification);
             safe->refresh();
             safe->repaint();
             safe->drag.setText ("Loaded on this track. Press play, or drag\n" + safe->file.getFileName(), dontSendNotification);
@@ -360,7 +447,7 @@ private:
     Look look;
     ListBox list;
     Panel settings, colors;
-    TextButton settingsBtn { "Settings" }, colorsBtn { "Colors" }, recentBtn { "Recent" },
+    TextButton settingsBtn { "Settings" }, colorsBtn { "Colors" }, recentBtn { "Recents" },
                bgBtn { "Background" }, accentBtn { "Accent" }, textBtn { "Text" }, resetBtn { "Reset" };
     ComboBox qualityBox;
     Label qualityLabel, note;
@@ -371,7 +458,10 @@ private:
     TextButton button { "Download MP3" };
     Label status, drag { {}, "Your beat will appear here" };
     String link;
-    File file;
+    File file, selectedFile;
+    int downloadQuality = 1;
+    StringArray recentDetails;
+    TextButton themeButton { "Change theme" };
 };
 
 class Processor : public AudioProcessor, public PlayerHost
