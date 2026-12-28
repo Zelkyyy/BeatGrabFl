@@ -9,8 +9,22 @@ static File toolsDir() { return File::getSpecialLocation (File::commonApplicatio
 static Colour bg, accent, textCol, glass, line, muted;
 static void setTheme (Colour b, Colour a, Colour t)
 {
-    bg = b; accent = a; textCol = t;
-    glass = t.withAlpha (0.08f); line = t.withAlpha (0.15f); muted = t.withAlpha (0.7f);
+    bg = b.withAlpha (1.0f);
+    textCol = t.withAlpha (1.0f);
+    // Keep an old black or transparent accent from hiding every accent-painted control.
+    const auto distance = [] (Colour x, Colour y)
+    {
+        return std::max ({ std::abs (int (x.getRed()) - int (y.getRed())),
+                           std::abs (int (x.getGreen()) - int (y.getGreen())),
+                           std::abs (int (x.getBlue()) - int (y.getBlue())) });
+    };
+    accent = a.withAlpha (1.0f);
+    if (a.getAlpha() < 32 || distance (accent, bg) < 24)
+    {
+        const Colour violet (0xffb18aff);
+        accent = distance (violet, bg) >= 48 ? violet : bg.contrasting();
+    }
+    glass = textCol.withAlpha (0.08f); line = textCol.withAlpha (0.15f); muted = textCol.withAlpha (0.7f);
 }
 
 // A tinted vertical fill and a fading rim give the surface depth at any theme colour.
@@ -173,6 +187,89 @@ struct Panel : Component
     }
 };
 
+static File trackInfoFile (const File& f, const String& extension)
+{
+    auto identity = f.getFileName() + "|" + String (f.getSize()) + "|" + String (f.getLastModificationTime().toMilliseconds());
+    return musicDir().getChildFile (".track-info").getChildFile (String::toHexString (identity.hashCode64()) + extension);
+}
+
+struct TrackCard : Component
+{
+    File audio;
+    Image cover;
+    String title;
+    bool started = false;
+
+    void showTrack (const File& next)
+    {
+        audio = next;
+        cover = {};
+        title.clear();
+        if (audio.existsAsFile())
+        {
+            title = trackInfoFile (audio, ".txt").loadFileAsString().trim();
+            if (title.isEmpty()) title = audio.getFileNameWithoutExtension();
+            cover = ImageFileFormat::loadFrom (trackInfoFile (audio, ".jpg"));
+        }
+        setMouseCursor (audio == File() ? MouseCursor::NormalCursor : MouseCursor::DraggingHandCursor);
+        repaint();
+    }
+
+    void mouseEnter (const MouseEvent&) override { repaint(); }
+    void mouseExit (const MouseEvent&) override { repaint(); }
+    void mouseDown (const MouseEvent&) override { started = false; }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (started || e.getDistanceFromDragStart() < 5 || !audio.existsAsFile()) return;
+        started = true;
+        DragAndDropContainer::performExternalDragDropOfFiles ({ audio.getFullPathName() }, false, this);
+    }
+
+    void paint (Graphics& g) override
+    {
+        auto box = getLocalBounds().toFloat().reduced (0.5f);
+        if (audio == File())
+        {
+            g.setColour (muted);
+            g.setFont (Font (FontOptions (15.0f)));
+            g.drawText ("Your downloaded track will appear here", getLocalBounds(), Justification::centred);
+            return;
+        }
+        drawGlass (g, box, 13, bg.interpolatedWith (accent, isMouseOver() ? 0.13f : 0.07f));
+        Rectangle<float> art (12, 12, 68, 51);
+        Path mask;
+        mask.addRoundedRectangle (art, 7);
+        {
+            Graphics::ScopedSaveState save (g);
+            g.reduceClipRegion (mask);
+            if (cover.isValid())
+                g.drawImage (cover, art, RectanglePlacement::fillDestination);
+            else
+            {
+                g.setColour (bg.interpolatedWith (accent, 0.23f));
+                g.fillRect (art);
+                g.setColour (accent);
+                const int heights[] = { 9, 19, 28, 15, 8 };
+                for (int i = 0; i < 5; ++i)
+                    g.fillRoundedRectangle (30.0f + i*7, 37.5f-heights[i]*0.5f, 4, (float) heights[i], 2);
+            }
+        }
+        g.setColour (muted);
+        g.setFont (Font (FontOptions (13.0f)));
+        g.drawText ("Ready to import", 93, 10, 271, 17, Justification::centredLeft);
+        g.setColour (textCol);
+        g.setFont (Font (FontOptions (17.0f, Font::bold)));
+        g.drawFittedText (title, 93, 28, 270, 37, Justification::centredLeft, 2);
+        g.setColour (accent);
+        g.fillRoundedRectangle (378, 18, 168, 39, 10);
+        static const Path cursor = Drawable::parseSVGPath ("M 393 28 L 395 46 L 400 41 L 404 48 L 407 46 L 403 39 L 410 38 Z");
+        g.setColour (accent.contrasting());
+        g.fillPath (cursor);
+        g.setFont (Font (FontOptions (15.0f, Font::bold)));
+        g.drawText ("Drag to Playlist", 415, 18, 125, 39, Justification::centred);
+    }
+};
+
 class Editor : public AudioProcessorEditor, private Thread, private Timer, private ListBoxModel, private ChangeListener, public DragAndDropContainer
 {
 public:
@@ -180,8 +277,7 @@ public:
     {
         loadSettings();
         file = player.file;
-        if (file.existsAsFile())
-            drag.setText ("Loaded on this track\n" + file.getFileName(), dontSendNotification);
+        drag.showTrack (file);
         setLookAndFeel (&look);
         url.setTextToShowWhenEmpty ("Paste a YouTube link", muted);
         url.setIndents (14, 0);
@@ -196,13 +292,11 @@ public:
                    || link.startsWith ("https://youtu.be/")))
                 return status.setText ("That isn't a YouTube link", dontSendNotification);
             button.setEnabled (false);
+            drag.showTrack (File());
             displayMetrics ("Waiting");
             status.setText ("Downloading...", dontSendNotification);
             startThread();
         };
-        drag.setJustificationType (Justification::centred);
-        drag.setColour (Label::textColourId, textCol);
-        drag.addMouseListener (this, false);
         status.setJustificationType (Justification::centred);
 
         for (Component* c : { (Component*) &url, (Component*) &button, (Component*) &status, (Component*) &drag })
@@ -245,7 +339,7 @@ public:
         settingsBtn.onClick = [this] { showPage (Page::settings); };
         recentBtn.onClick = [this] { refresh(); showPage (Page::recent); };
         themeChanged();
-        setSize (620, 438);
+        setSize (620, 472);
         showPage (Page::home);
         startTimerHz (30);
     }
@@ -296,7 +390,7 @@ public:
             return;
         }
         g.setColour (bg.interpolatedWith (textCol, 0.045f));
-        g.fillRoundedRectangle (30, 194, 560, 196, 16);
+        g.fillRoundedRectangle (30, 194, 560, 139, 16);
         g.setColour (line);
         g.fillRect (299, 216, 1, 66);
         paintMetric (g, 54, "TEMPO  /  BPM", bpmValue);
@@ -321,8 +415,8 @@ public:
         settingsBtn.setBounds (508, 19, 82, 32);
         url.setBounds (30, 132, 410, 42);
         button.setBounds (452, 132, 138, 42);
-        drag.setBounds (51, 339, 518, 43);
-        status.setBounds (30, 395, 560, 29);
+        drag.setBounds (30, 341, 560, 75);
+        status.setBounds (30, 424, 560, 29);
         list.setBounds (30, 133, 560, 280);
         settings.setBounds (30, 92, 560, 298);
         colors.setBounds (settings.getBounds());
@@ -336,12 +430,6 @@ public:
         resetBtn.setBounds (20, 147, 140, 30);
         backBtn.setBounds (20, 190, 140, 30);
         picker.setBounds (178, 14, 306, 214);
-    }
-
-    void mouseDrag (const MouseEvent& e) override
-    {
-        if (e.eventComponent == &drag && file.existsAsFile() && ! isDragAndDropActive())
-            performExternalDragDropOfFiles ({ file.getFullPathName() }, false, this);
     }
 
 private:
@@ -417,7 +505,7 @@ private:
         url.applyColourToAllText (textCol);
         url.setTextToShowWhenEmpty ("Paste a YouTube link", muted);
         status.setColour (Label::textColourId, muted);
-        drag.setColour (Label::textColourId, textCol);
+        drag.repaint();
         qualityLabel.setColour (Label::textColourId, textCol);
         note.setColour (Label::textColourId, muted);
         repaint();
@@ -490,6 +578,7 @@ private:
         selectedFile = recent[row];
         showPage (Page::home);
         button.setEnabled (false);
+        drag.showTrack (selectedFile);
         displayMetrics ("Analysing");
         status.setText ("Loading beat...", dontSendNotification);
         startThread();
@@ -552,13 +641,37 @@ private:
         return description;
     }
 
+    void cacheThumbnail (const File& track, const String& address)
+    {
+        const auto host = URL (address).getDomain().toLowerCase();
+        if (!address.startsWith ("https://") || !(host == "ytimg.com" || host.endsWith (".ytimg.com"))) return;
+        auto destination = trackInfoFile (track, ".jpg");
+        if (destination.existsAsFile()) return;
+        TemporaryFile temporary (destination);
+        ChildProcess converter;
+        StringArray args { toolsDir().getChildFile ("ffmpeg.exe").getFullPathName(), "-nostdin", "-v", "error",
+            "-protocol_whitelist", "https,tls,tcp", "-rw_timeout", "3500000", "-i", address,
+            "-frames:v", "1", "-vf", "scale=240:-2", "-c:v", "mjpeg", "-f", "image2", "-y",
+            temporary.getFile().getFullPathName() };
+        if (!converter.start (args, 0)) return;
+        const double deadline = Time::getMillisecondCounterHiRes() + 5000;
+        while (converter.isRunning())
+        {
+            if (threadShouldExit() || Time::getMillisecondCounterHiRes() > deadline) { converter.kill(); return; }
+            wait (50);
+        }
+        if (converter.getExitCode() == 0 && temporary.getFile().getSize() > 0)
+            temporary.overwriteTargetFileWithTemporary();
+    }
+
     void run() override
     {
         musicDir().createDirectory();
         File track = selectedFile;
+        String artworkUrl;
         if (track == File())
         {
-            TemporaryFile temporary;
+            TemporaryFile temporary, titleOutput, artworkOutput;
             auto result = temporary.getFile();
             StringArray args { toolsDir().getChildFile ("yt-dlp.exe").getFullPathName(),
                 "--no-playlist", "-x", "--audio-format", "mp3", "--audio-quality", StringArray ({ "0", "320K", "192K", "128K" })[downloadQuality - 1],
@@ -567,6 +680,8 @@ private:
                 "--windows-filenames", "--no-mtime",
                 "-o", musicDir().getChildFile ("%(title)s.%(ext)s").getFullPathName(),
                 "--print-to-file", "after_move:filepath", result.getFullPathName(),
+                "--print-to-file", "after_move:title", titleOutput.getFile().getFullPathName(),
+                "--print-to-file", "after_move:thumbnail", artworkOutput.getFile().getFullPathName(),
                 "--", link };
 
             ChildProcess proc;
@@ -579,21 +694,32 @@ private:
             }
 
             auto path = result.loadFileAsString().trim();
-            if (ok && proc.getExitCode() == 0 && File::isAbsolutePath (path)) track = File (path);
+            if (ok && proc.getExitCode() == 0 && File::isAbsolutePath (path)) {
+                track = File (path);
+                if (track.existsAsFile())
+                {
+                    auto nameFile = trackInfoFile (track, ".txt");
+                    nameFile.getParentDirectory().createDirectory();
+                    nameFile.replaceWithText (titleOutput.getFile().loadFileAsString().trim());
+                    artworkUrl = artworkOutput.getFile().loadFileAsString().trim();
+                }
+            }
         }
         auto path = track.existsAsFile() ? track.getFullPathName() : String();
         String details;
         if (path.isNotEmpty())
         {
             Component::SafePointer<Editor> editor (this);
-            MessageManager::callAsync ([editor] {
+            MessageManager::callAsync ([editor, track] {
                 if (editor != nullptr) {
+                    editor->drag.showTrack (track);
                     editor->displayMetrics ("Analysing");
                     editor->status.setText ("Listening for tempo and key...", dontSendNotification);
                 }
             });
             player.load (track);
             details = analyseFile (track);
+            if (!threadShouldExit()) cacheThumbnail (track, artworkUrl);
         }
         if (threadShouldExit()) return;
         Component::SafePointer<Editor> safe (this);
@@ -604,6 +730,7 @@ private:
             safe->button.setEnabled (true);
             if (path.isEmpty())
             {
+                safe->drag.showTrack (safe->file);
                 safe->displayMetrics ({});
                 return safe->status.setText ("Failed: check the link and tools folder", dontSendNotification);
             }
@@ -612,7 +739,7 @@ private:
             safe->status.setText (details.contains ("~") ? "~ indicates a tentative estimate" : String(), dontSendNotification);
             safe->refresh();
             safe->repaint();
-            safe->drag.setText ("Loaded on this track. Press play, or drag\n" + safe->file.getFileName(), dontSendNotification);
+            safe->drag.showTrack (safe->file);
         });
     }
 
@@ -629,7 +756,8 @@ private:
     Array<File> recent;
     TextEditor url;
     MotionButton button { "Download MP3" };
-    Label status, drag { {}, "Your beat will appear here" };
+    Label status;
+    TrackCard drag;
     String link;
     File file, selectedFile;
     int downloadQuality = 1;
